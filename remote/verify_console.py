@@ -46,7 +46,7 @@ def main():
     release_client = threading.Event()
     client_ready = threading.Event()
     client_errors = []
-    control_states = []
+    seen = []
     results = {}
     with tempfile.TemporaryDirectory(
         prefix="windows-mcp-console-test-", ignore_cleanup_errors=True
@@ -91,8 +91,7 @@ def main():
                     ) as client:
                         tools = await client.list_tools()
                         assert len(tools) > 0
-                        status = await client.call_tool("ControlStatus", {})
-                        control_states.append(status.data["state"])
+                        seen.append(({t.name for t in tools}, client.instructions or ""))
                         client_ready.set()
                         await asyncio.to_thread(release_client.wait, 20)
 
@@ -116,7 +115,10 @@ def main():
                 "127.0.0.1:" in app.tree.item(item, "values")[0] for item in app.tree.get_children()
             )
             results["authenticated_mcp_and_live_connection_row"] = True
-            assert control_states == ["disabled"], control_states
+            # The server removes ControlStatus only when desktop control is off.
+            tool_names, instructions = seen[0]
+            assert "Screenshot" in tool_names and "ControlStatus" not in tool_names, tool_names
+            assert "Screenshot" in instructions and "ControlStatus" not in instructions
             results["control_gating_off"] = True
 
             opener = build_opener(ProxyHandler({}))

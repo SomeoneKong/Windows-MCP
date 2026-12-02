@@ -5,8 +5,10 @@ Usage: ``python -m windows_mcp.remote.server <config.toml>``
 Prints one ``@@WINDOWS_MCP_EVENT@@{json}`` line per event (starting, ready, request, error) on
 stdout, and shuts down gracefully when ``stop`` arrives on stdin or stdin closes.
 
-Two upstream defaults are turned off unless the environment sets them: telemetry
-(``ANONYMIZED_TELEMETRY``) and desktop control coordination (``WINDOWS_MCP_CONTROL``).
+Three upstream defaults are turned off unless the environment sets them: telemetry
+(``ANONYMIZED_TELEMETRY``), desktop control coordination (``WINDOWS_MCP_CONTROL``) and the
+border flash after each screenshot (``WINDOWS_MCP_DISABLE_FLASH``). Without desktop control,
+the ControlStatus tool and the instructions about releasing control are removed.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ import win32file
 import win32pipe
 
 EVENT_PREFIX = "@@WINDOWS_MCP_EVENT@@"
+CONTROL_TOOL = "ControlStatus"
 _output_lock = threading.Lock()
 
 
@@ -63,6 +66,33 @@ class RequestMonitor:
         await self.app(scope, receive, monitored_send)
 
 
+def strip_control_guidance(instructions: str) -> str:
+    """Drop the instructions bullet that names ControlStatus, in any language.
+
+    A bullet is a line starting with "- " plus its indented continuation lines. Every
+    translation keeps tool names verbatim, so the bullet is found by the tool name.
+    """
+    kept: list[str] = []
+    bullet: list[str] = []
+
+    def flush() -> None:
+        if not any(CONTROL_TOOL in line for line in bullet):
+            kept.extend(bullet)
+        bullet.clear()
+
+    for line in instructions.splitlines():
+        if line.startswith("- "):
+            flush()
+            bullet.append(line)
+        elif bullet and line.startswith(" ") and line.strip():
+            bullet.append(line)
+        else:
+            flush()
+            kept.append(line)
+    flush()
+    return "\n".join(kept)
+
+
 def run(config_path: Path) -> None:
     # Windows-MCP sends usage telemetry to PostHog unless this is "false";
     # keep it off unless the environment explicitly turns it on.
@@ -72,6 +102,8 @@ def run(config_path: Path) -> None:
     # physical input, no input blocking and no control indicator. The environment
     # variable outranks [control] enabled in config.toml.
     os.environ.setdefault("WINDOWS_MCP_CONTROL", "false")
+    # The border flash after each screenshot is off too; set the variable to "0" to show it.
+    os.environ.setdefault("WINDOWS_MCP_DISABLE_FLASH", "1")
 
     import uvicorn
     from starlette.middleware import Middleware
@@ -102,8 +134,9 @@ def run(config_path: Path) -> None:
             stop_requested.set()
 
     threading.Thread(target=read_commands, daemon=True).start()
-    # The two hooks below wrap internals of this package and of the locked uvicorn;
-    # remote/verify_console.py exercises both after every upstream sync.
+    # The hooks below rely on internals of this package (_http_middleware, _mcp,
+    # _control_config) and of the locked uvicorn; remote/verify_console.py exercises
+    # them after every upstream sync.
     original_middleware = windows_main._http_middleware
 
     def monitored_middleware(*args, **kwargs):
@@ -114,6 +147,13 @@ def run(config_path: Path) -> None:
 
     async def monitored_serve(server, *args, **kwargs):
         server.config.timeout_graceful_shutdown = 3
+        # Tools, filters and the translated text are final once uvicorn starts serving.
+        mcp = windows_main._mcp
+        if mcp is not None and not windows_main._control_config.enabled:
+            # Without control, ControlStatus only reports "disabled" and the advice
+            # to release control would cost the agent a pointless call.
+            mcp.local_provider.remove_tool(CONTROL_TOOL)
+            mcp.instructions = strip_control_guidance(mcp.instructions or "")
 
         async def watch():
             announced = False
