@@ -42,7 +42,8 @@ $commit = (git -C $repo rev-parse HEAD).Trim()
 $dist = Join-Path $repo "dist"
 $work = Join-Path $dist "bundle-work"
 $bundle = Join-Path $work "windows-mcp-remote"
-$name = "windows-mcp-remote-$Version-win-x64"
+# 发布标签以 remote- 开头，文件名里去掉它，避免出现 windows-mcp-remote-remote-…
+$name = "windows-mcp-remote-$($Version -replace '^remote-', '')-win-x64"
 if (Test-Path $work) { Remove-Item -LiteralPath $work -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $bundle | Out-Null
 
