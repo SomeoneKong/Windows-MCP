@@ -46,6 +46,7 @@ def main():
     release_client = threading.Event()
     client_ready = threading.Event()
     client_errors = []
+    control_states = []
     results = {}
     with tempfile.TemporaryDirectory(
         prefix="windows-mcp-console-test-", ignore_cleanup_errors=True
@@ -90,6 +91,8 @@ def main():
                     ) as client:
                         tools = await client.list_tools()
                         assert len(tools) > 0
+                        status = await client.call_tool("ControlStatus", {})
+                        control_states.append(status.data["state"])
                         client_ready.set()
                         await asyncio.to_thread(release_client.wait, 20)
 
@@ -113,6 +116,8 @@ def main():
                 "127.0.0.1:" in app.tree.item(item, "values")[0] for item in app.tree.get_children()
             )
             results["authenticated_mcp_and_live_connection_row"] = True
+            assert control_states == ["disabled"], control_states
+            results["control_gating_off"] = True
 
             opener = build_opener(ProxyHandler({}))
             try:

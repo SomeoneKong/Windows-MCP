@@ -3,8 +3,10 @@
 Usage: ``python -m windows_mcp.remote.server <config.toml>``
 
 Prints one ``@@WINDOWS_MCP_EVENT@@{json}`` line per event (starting, ready, request, error) on
-stdout, and shuts down gracefully when ``stop`` arrives on stdin or stdin closes. Telemetry is
-off unless ``ANONYMIZED_TELEMETRY`` is set in the environment.
+stdout, and shuts down gracefully when ``stop`` arrives on stdin or stdin closes.
+
+Two upstream defaults are turned off unless the environment sets them: telemetry
+(``ANONYMIZED_TELEMETRY``) and desktop control coordination (``WINDOWS_MCP_CONTROL``).
 """
 
 from __future__ import annotations
@@ -65,6 +67,11 @@ def run(config_path: Path) -> None:
     # Windows-MCP sends usage telemetry to PostHog unless this is "false";
     # keep it off unless the environment explicitly turns it on.
     os.environ.setdefault("ANONYMIZED_TELEMETRY", "false")
+    # A person at the target opens the console to hand the desktop to the remote agent,
+    # so the server runs without ownership gating: no consent countdown, no takeover by
+    # physical input, no input blocking and no control indicator. The environment
+    # variable outranks [control] enabled in config.toml.
+    os.environ.setdefault("WINDOWS_MCP_CONTROL", "false")
 
     import uvicorn
     from starlette.middleware import Middleware
