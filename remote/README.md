@@ -7,26 +7,38 @@ Windows-MCP 只能操作**它所运行的那台电脑**的桌面。本目录和 
                                      Tailscale 或局域网       双击桌面快捷方式启动，关窗口即停止
 ```
 
-- **被控端**：从本仓库源码安装 windows-mcp，由一个控制台窗口启动服务，靠令牌、来源白名单和防火墙限制访问。服务不自动启动，用时双击桌面快捷方式。
+- **被控端**：用自带 Python 的发布包（或从本仓库源码）安装 windows-mcp，由一个控制台窗口启动服务，靠令牌、来源白名单和防火墙限制访问。服务不自动启动，用时双击桌面快捷方式。
 - **控制端**：在 MCP 客户端里把每台被控端注册成一个 HTTP MCP 服务器，不需要安装 windows-mcp。
 
 走 Tailscale 时流量经 WireGuard 加密，不需要另外配 TLS。局域网直连时令牌是明文传输的。不要把端口暴露到公网。
 
 | 文件 | 作用 |
 |---|---|
-| `remote/setup-target.ps1` | 被控端部署脚本 |
+| `remote/setup-target.ps1` | 被控端部署脚本，发布包和源码两种方式共用 |
+| `remote/build-bundle.ps1` | 打包被控端发布包 |
 | `remote/verify_console.py` | 集成测试：用临时配置和随机端口另起一个服务，检查 MCP 握手、桌面控制权管理已关闭、PowerShell 工具启动的 shell 带着遥测退出设置、401/403 拒绝、令牌不进日志、停止后释放端口 |
 | `src/windows_mcp/remote/console.py` | 控制台窗口（tkinter）：启动和停止服务，显示监听地址、当前连接和访问记录 |
 | `src/windows_mcp/remote/server.py` | 由控制台启动的服务进程：运行 `windows-mcp serve`，默认关闭遥测和更新检查、桌面控制权管理和截图闪框，额外上报每个请求的来源和状态码，收到 `stop` 后断开连接并退出（7 秒内没退出，控制台会强制结束它） |
+| `.github/workflows/remote-bundle.yml` | 推送 `remote-v*` 标签时打包、测试并发布 GitHub Release |
 
 ## 一、部署被控端
 
-前提：被控端能访问 PyPI 和 astral.sh（安装 uv、下载依赖，第一次运行时 uv 可能要下载 Python 3.14）；走 Tailscale 的话要先装好 Tailscale 并登录到同一个 tailnet。
+有两种方式，部署出来的服务完全一样：
 
-1. 把**整个仓库**拷到被控端（`git clone` 或复制目录都可以）。
-2. 用**将被控制的那个用户**登录，打开普通 PowerShell（不要“以管理员身份运行”），在仓库根目录执行：
+- **发布包（推荐）**：从 GitHub Release 下载 `windows-mcp-remote-<版本>-win-x64.zip`。里面自带 Python 和全部依赖，被控端不需要安装 Python 或 uv，部署时也不需要联网。
+- **源码**：把整个仓库拷到被控端。被控端要能访问 PyPI 和 astral.sh：部署时会安装 uv、下载依赖，第一次运行时 uv 可能还要下载 Python 3.14。
+
+走 Tailscale 的话，要先在被控端装好 Tailscale 并登录到同一个 tailnet。
+
+1. 准备文件：
+   - 发布包：核对 zip 的 SHA256（Release 里的 `.sha256` 文件），解压到任意目录；
+   - 源码：`git clone` 或复制整个仓库。
+2. 用**将被控制的那个用户**登录，打开普通 PowerShell（不要“以管理员身份运行”）执行：
 
    ```powershell
+   # 发布包：在解压出的 windows-mcp-remote 目录里
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\setup-target.ps1 -Name <名称>
+   # 源码：在仓库根目录
    powershell -NoProfile -ExecutionPolicy Bypass -File .\remote\setup-target.ps1 -Name <名称>
    ```
 
@@ -37,11 +49,14 @@ Windows-MCP 只能操作**它所运行的那台电脑**的桌面。本目录和 
 
 脚本做的事：
 
-- 用 `uv export` 从仓库的 `uv.lock` 导出依赖版本作为约束，再 `uv tool install` 从本仓库源码安装 windows-mcp（Python 3.14）。所有依赖的版本都与 `uv.lock` 一致。
+- 安装 windows-mcp：
+  - 发布包：把解压出的整个目录复制到 `%LOCALAPPDATA%\Programs\windows-mcp-remote`（已有旧版本时先删掉），并去掉文件上“来自网络”的标记。之后解压出的目录就可以删了。
+  - 源码：用 `uv export` 从仓库的 `uv.lock` 导出依赖版本作为约束，再 `uv tool install` 从源码安装 windows-mcp（Python 3.14）。
+  - 两种方式下，所有依赖的版本都与 `uv.lock` 一致。
 - 写 `~\.windows-mcp\config.toml`。
 - 添加入站防火墙规则 `Windows-MCP-Trusted-Networks`，只放行白名单来源访问这个端口。
-- 在桌面创建快捷方式，执行 `pythonw -m windows_mcp.remote.console`。
-- **不注册任何自启**，没有计划任务，也不进启动文件夹。
+- 在桌面创建快捷方式，用安装好的 `pythonw` 执行 `-m windows_mcp.remote.console`。
+- **不注册任何自启**，没有计划任务，也不进启动文件夹；发布包的 Python 也不写注册表、不加进 PATH，不影响本机已有的 Python。
 
 参数说明：
 
@@ -52,11 +67,14 @@ Windows-MCP 只能操作**它所运行的那台电脑**的桌面。本目录和 
 | `-Port` | `8000` | 监听端口 |
 | `-AuthKey` | 沿用已有令牌，没有则随机生成 | 指定后会覆盖旧令牌 |
 
-脚本可以重复运行，例如更新了仓库代码、改了端口或白名单之后再跑一次。不传 `-AuthKey` 时保留原令牌，控制端的配置不用改。**重复运行前先关掉控制台窗口**：服务运行时会占用 windows-mcp 的 Python，而且端口被占用时脚本会直接报错退出，不做任何修改。
+脚本可以重复运行，例如换了新版本、改了端口或白名单之后再跑一次。发布包可以从新解压的目录运行，也可以直接运行 `%LOCALAPPDATA%\Programs\windows-mcp-remote\setup-target.ps1` 只改配置。不传 `-AuthKey` 时保留原令牌，控制端的配置不用改。**重复运行前先关掉控制台窗口**：服务运行时会占用 windows-mcp 的 Python，而且端口被占用时脚本会直接报错退出，不做任何修改。
 
-可选：部署完以后跑一遍集成测试，应打印 9 项都为 `true` 的 JSON。它用随机端口，控制台开着也可以跑。冷启动时导入依赖要十几秒，整个测试大约一分钟：
+可选：部署完以后跑一遍集成测试，应打印 9 项都为 `true` 的 JSON。它用随机端口，控制台开着也可以跑，大约十几秒到一分钟：
 
 ```powershell
+# 发布包
+$d = "$env:LOCALAPPDATA\Programs\windows-mcp-remote"; & "$d\python\python.exe" "$d\verify_console.py"
+# 源码
 & "$env:APPDATA\uv\tools\windows-mcp\Scripts\python.exe" .\remote\verify_console.py
 ```
 
@@ -95,7 +113,7 @@ claude mcp get <名称>     # 显示 √ Connected 即可（被控端的控制�
 | 改端口、白名单或令牌 | 关掉控制台，带上新参数重新运行 `setup-target.ps1`。换了令牌或端口的话，控制端要删掉原来的注册再重新添加 |
 | 禁用部分工具 | 在 `~\.windows-mcp\config.toml` 里加 `[tools]` 段，例如 `exclude = ["Registry"]`，然后关掉控制台再打开。注意重新运行部署脚本会重写这个文件 |
 | 删除防火墙规则 | 管理员 PowerShell：`Remove-NetFirewallRule -Name Windows-MCP-Trusted-Networks` |
-| 卸载 | 关掉控制台，删除桌面快捷方式，执行 `& "$env:USERPROFILE\.local\bin\uv.exe" tool uninstall windows-mcp`，删除 `~\.windows-mcp`，最后删除防火墙规则 |
+| 卸载 | 关掉控制台，删除桌面快捷方式；发布包删除 `%LOCALAPPDATA%\Programs\windows-mcp-remote`，源码方式执行 `& "$env:USERPROFILE\.local\bin\uv.exe" tool uninstall windows-mcp`；再删除 `~\.windows-mcp`，最后删除防火墙规则 |
 
 **同步上游**：`server.py` 用到了 windows-mcp 的内部实现（`windows_mcp.__main__` 里的 `_http_middleware`、`_mcp`、`_control_config`）和 uvicorn 的 `Server.serve`，去掉控制权说明时还依赖服务说明的条目格式。上游改了这些，服务就可能起不来，或者说明没去干净。所以同步上游之后要跑单元测试和集成测试：
 
@@ -106,7 +124,15 @@ uv run --extra dev pytest tests/test_remote_instructions.py
 uv run python remote/verify_console.py
 ```
 
-测试通过后，在被控端拉取新代码，关掉控制台，重新运行部署脚本。
+测试通过后发布新版本（见下面），被控端换上新的发布包重新运行部署脚本；用源码部署的被控端拉取新代码，关掉控制台，重新运行部署脚本。
+
+**发布**：推送 `remote-v` 开头的标签，GitHub Actions（`.github/workflows/remote-bundle.yml`）会打包、解压后跑集成测试，通过后创建同名 Release 并上传 zip 和 `.sha256`。标签按“上游版本-序号”起名，例如 `remote-v0.9.0-1`。不要用 `v` 开头的标签：那会触发上游的 `publish.yml`。也可以在本地打包：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\remote\build-bundle.ps1 -Version remote-v0.9.0-1
+```
+
+产物在 `dist\` 下。打包要用 uv 联网下载 Python 和依赖。Python 版本取自仓库的 `.python-version`，依赖版本取自 `uv.lock`。
 
 ## 注意事项
 
@@ -119,7 +145,7 @@ uv run python remote/verify_console.py
   | fastmcp 的更新检查 | 显示启动横幅时访问 PyPI 查新版本。windows-mcp 本来就不显示横幅，所以平时不会触发 | `FASTMCP_CHECK_FOR_UPDATES=off`，防止上游以后打开横幅 |
   | fastmcp / mcp 的 OpenTelemetry | 只装了 OpenTelemetry API，没装 SDK 和导出器，所以什么都不发出去 | 不需要处理 |
 
-  剩下的对外访问都是 AI 主动发起的，不算上报：Scrape 工具抓取 AI 指定的网址，以及 AI 通过 PowerShell、App 等工具执行的操作。部署时 uv 会从 PyPI 下载依赖（请求头里带有 uv、Python 和系统的版本信息），首次部署还会访问 astral.sh 安装 uv。
+  剩下的对外访问都是 AI 主动发起的，不算上报：Scrape 工具抓取 AI 指定的网址，以及 AI 通过 PowerShell、App 等工具执行的操作。用发布包部署时不联网；用源码部署时 uv 会从 PyPI 下载依赖（请求头里带有 uv、Python 和系统的版本信息），首次部署还会访问 astral.sh 安装 uv。
 - **完全控制权**：windows-mcp 提供 PowerShell、FileSystem、Registry、Process 等工具，拿到令牌就等于拥有该用户的全部权限。令牌不要提交到 git，也不要发到聊天工具里。
 - **桌面控制权管理默认关闭**：在被控端打开控制台，本身就表示把桌面交给远程 AI，所以 `server.py` 把 `WINDOWS_MCP_CONTROL` 默认设为 `false`，关掉上游默认开启的桌面控制权管理。关掉以后：
   - AI 开始操作前不再弹出倒计时确认框，也不用等待；

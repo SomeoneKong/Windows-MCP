@@ -3,11 +3,15 @@
   在被控 Windows 电脑上部署 Windows-MCP 远程服务（桌面快捷方式手动启动）。
 
 .DESCRIPTION
-  把整个仓库拷到被控端，以“将被控制的那个用户”登录后，在普通（非管理员）PowerShell 中运行：
-    powershell -NoProfile -ExecutionPolicy Bypass -File .\remote\setup-target.ps1
+  以“将被控制的那个用户”登录后，在普通（非管理员）PowerShell 中运行。两种用法：
+    发布包：解压 windows-mcp-remote-*.zip，在解压出的目录里运行
+      powershell -NoProfile -ExecutionPolicy Bypass -File .\setup-target.ps1
+    源码：把整个仓库拷到被控端，在仓库根目录运行
+      powershell -NoProfile -ExecutionPolicy Bypass -File .\remote\setup-target.ps1
 
   脚本会：
-    1. 安装 uv（如未安装），按仓库的 uv.lock 锁定依赖，从本仓库源码安装 windows-mcp
+    1. 发布包：把整个目录复制到 %LOCALAPPDATA%\Programs\windows-mcp-remote，用自带的 Python，不需要联网
+       源码：安装 uv（如未安装），按仓库的 uv.lock 锁定依赖，从源码安装 windows-mcp
     2. 写入 ~/.windows-mcp/config.toml（streamable-http、0.0.0.0、Bearer 令牌、来源白名单）
     3. 添加只放行白名单来源的入站防火墙规则（会弹出一次 UAC）
     4. 在桌面创建“Windows-MCP 手动启动”快捷方式
@@ -52,9 +56,15 @@ function Invoke-Native {
 $AllowList = @($AllowList -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 if ($AllowList.Count -eq 0) { throw "AllowList 不能为空" }
 
+# 发布包里本脚本旁边是自带的 Python；源码方式下本脚本在仓库的 remote 目录里
+$isBundle = Test-Path (Join-Path $PSScriptRoot "python\pythonw.exe")
 $repo = Split-Path -Parent $PSScriptRoot
-foreach ($f in @("pyproject.toml", "uv.lock", "src\windows_mcp\remote\console.py")) {
-    if (-not (Test-Path (Join-Path $repo $f))) { throw "缺少 $f，要把整个仓库拷到被控端，从 remote 目录运行本脚本" }
+if (-not $isBundle) {
+    foreach ($f in @("pyproject.toml", "uv.lock", "src\windows_mcp\remote\console.py")) {
+        if (-not (Test-Path (Join-Path $repo $f))) {
+            throw "缺少 $f。用发布包时要在解压出的目录里运行本脚本；用源码时要把整个仓库拷到被控端"
+        }
+    }
 }
 
 # 控制台运行时会锁住 windows-mcp 的 Python，重装会失败；端口被别的程序占用时服务也起不来
@@ -67,25 +77,45 @@ if ($owner) {
 $configDir = Join-Path $env:USERPROFILE ".windows-mcp"
 $configFile = Join-Path $configDir "config.toml"
 
-# 1. uv 与 windows-mcp
-$uv = Join-Path $env:USERPROFILE ".local\bin\uv.exe"
-if (-not (Test-Path $uv)) {
-    Write-Host "== 安装 uv"
-    powershell -NoProfile -ExecutionPolicy ByPass -Command "irm https://astral.sh/uv/install.ps1 | iex"
-    if (-not (Test-Path $uv)) { throw "uv 安装失败：未找到 $uv" }
-}
+# 1. windows-mcp
+if ($isBundle) {
+    $installDir = Join-Path $env:LOCALAPPDATA "Programs\windows-mcp-remote"
+    $source = $PSScriptRoot.TrimEnd("\")
+    if ($source -ine $installDir) {
+        if ($source.StartsWith("$installDir\", [StringComparison]::OrdinalIgnoreCase)) {
+            throw "不要把发布包解压到 $installDir 里面，换个目录解压再运行"
+        }
+        Write-Host "== 安装到 $installDir"
+        if (Test-Path $installDir) {
+            try { Remove-Item -LiteralPath $installDir -Recurse -Force }
+            catch { throw "无法删除旧版本 $installDir（$($_.Exception.Message)）。先关掉 Windows-MCP 控制台窗口再运行" }
+        }
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $installDir) | Out-Null
+        Copy-Item -LiteralPath $source -Destination $installDir -Recurse
+    }
+    # 从网上下载的 zip 解压出来的文件带“来自网络”标记，启动时会弹安全警告
+    Get-ChildItem -LiteralPath $installDir -Recurse -File | Unblock-File
+    $toolScripts = Join-Path $installDir "python"
+} else {
+    $uv = Join-Path $env:USERPROFILE ".local\bin\uv.exe"
+    if (-not (Test-Path $uv)) {
+        Write-Host "== 安装 uv"
+        powershell -NoProfile -ExecutionPolicy ByPass -Command "irm https://astral.sh/uv/install.ps1 | iex"
+        if (-not (Test-Path $uv)) { throw "uv 安装失败：未找到 $uv" }
+    }
 
-Write-Host "== 从 $repo 安装 windows-mcp（依赖版本按 uv.lock；没有 Python $PythonVersion 时 uv 会自动下载）"
-$constraints = Join-Path ([IO.Path]::GetTempPath()) "windows-mcp-constraints-$PID.txt"
-try {
-    Invoke-Native $uv @("export", "--project", $repo, "--frozen", "--no-dev", "--no-hashes",
-        "--no-emit-project", "--no-header", "--quiet", "--output-file", $constraints)
-    Invoke-Native $uv @("tool", "install", $repo, "--python", $PythonVersion,
-        "--constraints", $constraints, "--reinstall-package", "windows-mcp")
-} finally {
-    Remove-Item -LiteralPath $constraints -ErrorAction SilentlyContinue
+    Write-Host "== 从 $repo 安装 windows-mcp（依赖版本按 uv.lock；没有 Python $PythonVersion 时 uv 会自动下载）"
+    $constraints = Join-Path ([IO.Path]::GetTempPath()) "windows-mcp-constraints-$PID.txt"
+    try {
+        Invoke-Native $uv @("export", "--project", $repo, "--frozen", "--no-dev", "--no-hashes",
+            "--no-emit-project", "--no-header", "--quiet", "--output-file", $constraints)
+        Invoke-Native $uv @("tool", "install", $repo, "--python", $PythonVersion,
+            "--constraints", $constraints, "--reinstall-package", "windows-mcp", "--compile-bytecode")
+    } finally {
+        Remove-Item -LiteralPath $constraints -ErrorAction SilentlyContinue
+    }
+    $toolScripts = Join-Path (& $uv tool dir) "windows-mcp\Scripts"
 }
-$toolScripts = Join-Path (& $uv tool dir) "windows-mcp\Scripts"
 $python = Join-Path $toolScripts "python.exe"
 $pythonw = Join-Path $toolScripts "pythonw.exe"
 foreach ($exe in @($python, $pythonw)) { if (-not (Test-Path $exe)) { throw "未找到 $exe" } }
