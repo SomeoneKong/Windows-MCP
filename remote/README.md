@@ -15,9 +15,9 @@ Windows-MCP 只能操作**它所运行的那台电脑**的桌面。本目录和 
 | 文件 | 作用 |
 |---|---|
 | `remote/setup-target.ps1` | 被控端部署脚本 |
-| `remote/verify_console.py` | 集成测试：用临时配置和随机端口另起一个服务，检查 MCP 握手、401/403 拒绝、令牌不进日志、停止后释放端口 |
+| `remote/verify_console.py` | 集成测试：用临时配置和随机端口另起一个服务，检查 MCP 握手、桌面控制权管理已关闭、401/403 拒绝、令牌不进日志、停止后释放端口 |
 | `src/windows_mcp/remote/console.py` | 控制台窗口（tkinter）：启动和停止服务，显示监听地址、当前连接和访问记录 |
-| `src/windows_mcp/remote/server.py` | 由控制台启动的服务进程：运行 `windows-mcp serve`，默认关闭匿名遥测，额外上报每个请求的来源和状态码，收到 `stop` 后断开连接并退出（7 秒内没退出，控制台会强制结束它） |
+| `src/windows_mcp/remote/server.py` | 由控制台启动的服务进程：运行 `windows-mcp serve`，默认关闭匿名遥测和桌面控制权管理，额外上报每个请求的来源和状态码，收到 `stop` 后断开连接并退出（7 秒内没退出，控制台会强制结束它） |
 
 ## 一、部署被控端
 
@@ -54,7 +54,7 @@ Windows-MCP 只能操作**它所运行的那台电脑**的桌面。本目录和 
 
 脚本可以重复运行，例如更新了仓库代码、改了端口或白名单之后再跑一次。不传 `-AuthKey` 时保留原令牌，控制端的配置不用改。**重复运行前先关掉控制台窗口**：服务运行时会占用 windows-mcp 的 Python，而且端口被占用时脚本会直接报错退出，不做任何修改。
 
-可选：部署完以后跑一遍集成测试，应打印 7 项都为 `true` 的 JSON。它用随机端口，控制台开着也可以跑。冷启动时导入依赖要十几秒，整个测试大约一分钟：
+可选：部署完以后跑一遍集成测试，应打印 8 项都为 `true` 的 JSON。它用随机端口，控制台开着也可以跑。冷启动时导入依赖要十几秒，整个测试大约一分钟：
 
 ```powershell
 & "$env:APPDATA\uv\tools\windows-mcp\Scripts\python.exe" .\remote\verify_console.py
@@ -111,7 +111,12 @@ uv run python remote/verify_console.py
 
 - **遥测默认关闭**：windows-mcp 自身默认开启匿名遥测，发往 PostHog（`us.i.posthog.com`），带一个存在 `~\.windows-mcp\.windows-mcp-user-id` 里的持久 ID。`server.py` 启动前把 `ANONYMIZED_TELEMETRY` 默认设为 `false`，这样 windows-mcp 根本不创建 PostHog 客户端。确实想打开的话，在环境里显式设 `ANONYMIZED_TELEMETRY=true`。
 - **完全控制权**：windows-mcp 提供 PowerShell、FileSystem、Registry、Process 等工具，拿到令牌就等于拥有该用户的全部权限。令牌不要提交到 git，也不要发到聊天工具里。
-- **桌面控制权确认**：windows-mcp 默认启用桌面控制权管理（`[control]` 配置段）。AI 开始一段新的操作时，被控端会弹出倒计时确认框，默认 10 秒，倒计时结束就继续；倒计时期间有人动了鼠标键盘，这次操作会被拒绝。无人值守时这会让每段操作先等 10 秒，可以在 `config.toml` 里加 `[control]` 段设 `consent_countdown_seconds = 0` 关掉确认框。注意重新运行部署脚本会重写这个文件。
+- **桌面控制权管理默认关闭**：在被控端打开控制台，本身就表示把桌面交给远程 AI，所以 `server.py` 把 `WINDOWS_MCP_CONTROL` 默认设为 `false`，关掉上游默认开启的桌面控制权管理。关掉以后：
+  - AI 开始操作前不再弹出倒计时确认框，也不用等待；
+  - 本地动鼠标键盘不会打断 AI 的操作，也不会把控制权抢回来，本地用户刚操作过时 AI 也不用等待空闲；
+  - AI 操作期间不屏蔽本地的鼠标键盘输入，屏幕边缘也不再显示控制指示。
+
+  代价是 AI 的操作和本地的鼠标键盘会互相干扰，有人在用这台电脑时要先说好。所有工具调用改为逐个执行：一个工具在跑（比如一条耗时长的 PowerShell）时，其他调用要排队等它结束。`ControlStatus` 工具仍然存在，返回的 `state` 是 `disabled`。截图后屏幕上的橙红色闪框是另一个开关，不受影响，不想要的话设环境变量 `WINDOWS_MCP_DISABLE_FLASH=1`。想恢复上游的行为，在被控端环境里设 `WINDOWS_MCP_CONTROL=true`，这个环境变量优先于 `config.toml` 的 `[control] enabled`。
 - **要用时才开**：服务只在控制台窗口开着时运行。控制端连不上时，先确认被控端的控制台开着、状态是“正在运行”。
 - **必须保持登录且不锁屏**：控制台运行在用户的桌面会话里。锁屏、注销或进入睡眠后，截图和鼠标键盘操作都会失效。需要长时间远程控制时，关闭自动锁屏和睡眠。
 - **无法操作管理员窗口**：服务以普通权限运行，受 UIPI 限制，不能点击“以管理员身份运行”的窗口，也不能操作 UAC 弹窗。
