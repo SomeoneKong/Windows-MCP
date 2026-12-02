@@ -5,10 +5,10 @@ Usage: ``python -m windows_mcp.remote.server <config.toml>``
 Prints one ``@@WINDOWS_MCP_EVENT@@{json}`` line per event (starting, ready, request, error) on
 stdout, and shuts down gracefully when ``stop`` arrives on stdin or stdin closes.
 
-Three upstream defaults are turned off unless the environment sets them: telemetry
-(``ANONYMIZED_TELEMETRY``), desktop control coordination (``WINDOWS_MCP_CONTROL``) and the
-border flash after each screenshot (``WINDOWS_MCP_DISABLE_FLASH``). Without desktop control,
-the ControlStatus tool and the instructions about releasing control are removed.
+Sets the defaults in ``ENV_DEFAULTS`` unless the environment already has a value: no
+telemetry or update checks, no desktop control coordination, no screenshot flash. Without
+desktop control, the ControlStatus tool and the instructions about releasing control are
+removed.
 """
 
 from __future__ import annotations
@@ -29,6 +29,25 @@ import win32pipe
 
 EVENT_PREFIX = "@@WINDOWS_MCP_EVENT@@"
 CONTROL_TOOL = "ControlStatus"
+# Applied with setdefault, so a value already in the environment wins. Processes the
+# server starts (such as the shells of the PowerShell tool) inherit them.
+ENV_DEFAULTS = {
+    # Windows-MCP's PostHog telemetry.
+    "ANONYMIZED_TELEMETRY": "false",
+    # A person at the target opens the console to hand the desktop to the remote agent,
+    # so the server runs without ownership gating: no consent countdown, no takeover by
+    # physical input, no input blocking and no control indicator. The environment
+    # variable outranks [control] enabled in config.toml.
+    "WINDOWS_MCP_CONTROL": "false",
+    # The border flash after each screenshot; "0" shows it.
+    "WINDOWS_MCP_DISABLE_FLASH": "1",
+    # PowerShell 7, which the PowerShell tool prefers, sends startup and usage telemetry
+    # to Microsoft and checks for new releases unless these are set before it starts.
+    "POWERSHELL_TELEMETRY_OPTOUT": "1",
+    "POWERSHELL_UPDATECHECK": "Off",
+    # fastmcp asks PyPI for a newer release when it prints its startup banner.
+    "FASTMCP_CHECK_FOR_UPDATES": "off",
+}
 _output_lock = threading.Lock()
 
 
@@ -94,16 +113,9 @@ def strip_control_guidance(instructions: str) -> str:
 
 
 def run(config_path: Path) -> None:
-    # Windows-MCP sends usage telemetry to PostHog unless this is "false";
-    # keep it off unless the environment explicitly turns it on.
-    os.environ.setdefault("ANONYMIZED_TELEMETRY", "false")
-    # A person at the target opens the console to hand the desktop to the remote agent,
-    # so the server runs without ownership gating: no consent countdown, no takeover by
-    # physical input, no input blocking and no control indicator. The environment
-    # variable outranks [control] enabled in config.toml.
-    os.environ.setdefault("WINDOWS_MCP_CONTROL", "false")
-    # The border flash after each screenshot is off too; set the variable to "0" to show it.
-    os.environ.setdefault("WINDOWS_MCP_DISABLE_FLASH", "1")
+    # Before importing windows_mcp and fastmcp, which read some of these at import.
+    for name, value in ENV_DEFAULTS.items():
+        os.environ.setdefault(name, value)
 
     import uvicorn
     from starlette.middleware import Middleware

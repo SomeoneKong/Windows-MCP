@@ -25,6 +25,10 @@ from windows_mcp.remote.console import ControlWindow
 
 # Importing fastmcp and the tools takes several seconds on a cold start.
 STARTUP_TIMEOUT = 60
+SHELL_ENV_PROBE = (
+    'Write-Output "$env:ANONYMIZED_TELEMETRY|$env:POWERSHELL_TELEMETRY_OPTOUT|'
+    '$env:POWERSHELL_UPDATECHECK"'
+)
 
 
 def outside_ip():
@@ -92,6 +96,10 @@ def main():
                         tools = await client.list_tools()
                         assert len(tools) > 0
                         seen.append(({t.name for t in tools}, client.instructions or ""))
+                        shell = await client.call_tool(
+                            "PowerShell", {"command": SHELL_ENV_PROBE}, timeout=60
+                        )
+                        seen.append(shell.content[0].text)
                         client_ready.set()
                         await asyncio.to_thread(release_client.wait, 20)
 
@@ -120,6 +128,9 @@ def main():
             assert "Screenshot" in tool_names and "ControlStatus" not in tool_names, tool_names
             assert "Screenshot" in instructions and "ControlStatus" not in instructions
             results["control_gating_off"] = True
+            # Shells started by the PowerShell tool inherit the telemetry opt-outs.
+            assert "false|1|Off" in seen[1], seen[1]
+            results["telemetry_opt_outs_reach_shell"] = True
 
             opener = build_opener(ProxyHandler({}))
             try:
