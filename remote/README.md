@@ -17,7 +17,7 @@ Windows-MCP 只能操作**它所运行的那台电脑**的桌面。本目录和 
 | `remote/setup-target.ps1` | 被控端部署脚本 |
 | `remote/verify_console.py` | 集成测试：用临时配置和随机端口另起一个服务，检查 MCP 握手、桌面控制权管理已关闭、401/403 拒绝、令牌不进日志、停止后释放端口 |
 | `src/windows_mcp/remote/console.py` | 控制台窗口（tkinter）：启动和停止服务，显示监听地址、当前连接和访问记录 |
-| `src/windows_mcp/remote/server.py` | 由控制台启动的服务进程：运行 `windows-mcp serve`，默认关闭匿名遥测和桌面控制权管理，额外上报每个请求的来源和状态码，收到 `stop` 后断开连接并退出（7 秒内没退出，控制台会强制结束它） |
+| `src/windows_mcp/remote/server.py` | 由控制台启动的服务进程：运行 `windows-mcp serve`，默认关闭匿名遥测、桌面控制权管理和截图闪框，额外上报每个请求的来源和状态码，收到 `stop` 后断开连接并退出（7 秒内没退出，控制台会强制结束它） |
 
 ## 一、部署被控端
 
@@ -97,11 +97,12 @@ claude mcp get <名称>     # 显示 √ Connected 即可（被控端的控制�
 | 删除防火墙规则 | 管理员 PowerShell：`Remove-NetFirewallRule -Name Windows-MCP-Trusted-Networks` |
 | 卸载 | 关掉控制台，删除桌面快捷方式，执行 `& "$env:USERPROFILE\.local\bin\uv.exe" tool uninstall windows-mcp`，删除 `~\.windows-mcp`，最后删除防火墙规则 |
 
-**同步上游**：`server.py` 挂接了 windows-mcp 的内部函数 `windows_mcp.__main__._http_middleware` 和 uvicorn 的 `Server.serve`，上游改了这些实现，服务就可能起不来。所以同步上游之后要跑一遍集成测试：
+**同步上游**：`server.py` 用到了 windows-mcp 的内部实现（`windows_mcp.__main__` 里的 `_http_middleware`、`_mcp`、`_control_config`）和 uvicorn 的 `Server.serve`，去掉控制权说明时还依赖服务说明的条目格式。上游改了这些，服务就可能起不来，或者说明没去干净。所以同步上游之后要跑单元测试和集成测试：
 
 ```powershell
 git fetch upstream
 git rebase upstream/main
+uv run --extra dev pytest tests/test_remote_instructions.py
 uv run python remote/verify_console.py
 ```
 
@@ -114,9 +115,11 @@ uv run python remote/verify_console.py
 - **桌面控制权管理默认关闭**：在被控端打开控制台，本身就表示把桌面交给远程 AI，所以 `server.py` 把 `WINDOWS_MCP_CONTROL` 默认设为 `false`，关掉上游默认开启的桌面控制权管理。关掉以后：
   - AI 开始操作前不再弹出倒计时确认框，也不用等待；
   - 本地动鼠标键盘不会打断 AI 的操作，也不会把控制权抢回来，本地用户刚操作过时 AI 也不用等待空闲；
-  - AI 操作期间不屏蔽本地的鼠标键盘输入，屏幕边缘也不再显示控制指示。
+  - AI 操作期间不屏蔽本地的鼠标键盘输入，屏幕边缘也不再显示控制指示；
+  - 去掉 `ControlStatus` 工具，以及服务说明里“用完要释放控制权、用户接管后要停手”那一条，省得 AI 白白调用一次。
 
-  代价是 AI 的操作和本地的鼠标键盘会互相干扰，有人在用这台电脑时要先说好。所有工具调用改为逐个执行：一个工具在跑（比如一条耗时长的 PowerShell）时，其他调用要排队等它结束。`ControlStatus` 工具仍然存在，返回的 `state` 是 `disabled`。截图后屏幕上的橙红色闪框是另一个开关，不受影响，不想要的话设环境变量 `WINDOWS_MCP_DISABLE_FLASH=1`。想恢复上游的行为，在被控端环境里设 `WINDOWS_MCP_CONTROL=true`，这个环境变量优先于 `config.toml` 的 `[control] enabled`。
+  代价是 AI 的操作和本地的鼠标键盘会互相干扰，有人在用这台电脑时要先说好。所有工具调用改为逐个执行：一个工具在跑（比如一条耗时长的 PowerShell）时，其他调用要排队等它结束。想恢复上游的行为，在被控端环境里设 `WINDOWS_MCP_CONTROL=true`，这个环境变量优先于 `config.toml` 的 `[control] enabled`。
+- **截图闪框默认关闭**：上游每次截图后会在被控端屏幕上闪一下橙红色边框，`server.py` 把 `WINDOWS_MCP_DISABLE_FLASH` 默认设为 `1` 关掉它。想看到闪框，在被控端环境里设 `WINDOWS_MCP_DISABLE_FLASH=0`。
 - **要用时才开**：服务只在控制台窗口开着时运行。控制端连不上时，先确认被控端的控制台开着、状态是“正在运行”。
 - **必须保持登录且不锁屏**：控制台运行在用户的桌面会话里。锁屏、注销或进入睡眠后，截图和鼠标键盘操作都会失效。需要长时间远程控制时，关闭自动锁屏和睡眠。
 - **无法操作管理员窗口**：服务以普通权限运行，受 UIPI 限制，不能点击“以管理员身份运行”的窗口，也不能操作 UAC 弹窗。
