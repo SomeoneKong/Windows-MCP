@@ -1,0 +1,119 @@
+# 远程控制：手动启动的 Windows-MCP 服务
+
+Windows-MCP 只能操作**它所运行的那台电脑**的桌面。本目录和 `src/windows_mcp/remote/` 是这个 fork 新增的部分，用来在被控电脑上以 streamable-http 方式手动启动服务，再从另一台电脑上的 MCP 客户端（如 Claude Code）远程控制它：
+
+```
+控制端 (Claude Code 等 MCP 客户端) ──HTTP + Bearer 令牌──▶ 被控端 (windows-mcp, 0.0.0.0:8000)
+                                     Tailscale 或局域网       双击桌面快捷方式启动，关窗口即停止
+```
+
+- **被控端**：从本仓库源码安装 windows-mcp，由一个控制台窗口启动服务，靠令牌、来源白名单和防火墙限制访问。服务不自动启动，用时双击桌面快捷方式。
+- **控制端**：在 MCP 客户端里把每台被控端注册成一个 HTTP MCP 服务器，不需要安装 windows-mcp。
+
+走 Tailscale 时流量经 WireGuard 加密，不需要另外配 TLS。局域网直连时令牌是明文传输的。不要把端口暴露到公网。
+
+| 文件 | 作用 |
+|---|---|
+| `remote/setup-target.ps1` | 被控端部署脚本 |
+| `remote/verify_console.py` | 集成测试：用临时配置和随机端口另起一个服务，检查 MCP 握手、401/403 拒绝、令牌不进日志、停止后释放端口 |
+| `src/windows_mcp/remote/console.py` | 控制台窗口（tkinter）：启动和停止服务，显示监听地址、当前连接和访问记录 |
+| `src/windows_mcp/remote/server.py` | 由控制台启动的服务进程：运行 `windows-mcp serve`，默认关闭匿名遥测，额外上报每个请求的来源和状态码，收到 `stop` 后断开连接并退出（7 秒内没退出，控制台会强制结束它） |
+
+## 一、部署被控端
+
+前提：被控端能访问 PyPI 和 astral.sh（安装 uv、下载依赖，第一次运行时 uv 可能要下载 Python 3.14）；走 Tailscale 的话要先装好 Tailscale 并登录到同一个 tailnet。
+
+1. 把**整个仓库**拷到被控端（`git clone` 或复制目录都可以）。
+2. 用**将被控制的那个用户**登录，打开普通 PowerShell（不要“以管理员身份运行”），在仓库根目录执行：
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\remote\setup-target.ps1 -Name <名称>
+   ```
+
+   中途会弹出一次 UAC，用来添加防火墙规则。
+
+3. 脚本最后会打印一行 `claude mcp add ...` 命令，拿到控制端执行（见第二节）。
+4. 双击桌面上的 **Windows-MCP 手动启动**，窗口右上角显示“正在运行”即可。
+
+脚本做的事：
+
+- 用 `uv export` 从仓库的 `uv.lock` 导出依赖版本作为约束，再 `uv tool install` 从本仓库源码安装 windows-mcp（Python 3.14）。所有依赖的版本都与 `uv.lock` 一致。
+- 写 `~\.windows-mcp\config.toml`。
+- 添加入站防火墙规则 `Windows-MCP-Trusted-Networks`，只放行白名单来源访问这个端口。
+- 在桌面创建快捷方式，执行 `pythonw -m windows_mcp.remote.console`。
+- **不注册任何自启**，没有计划任务，也不进启动文件夹。
+
+参数说明：
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `-Name` | 小写计算机名 | 在控制端显示的 MCP 名称，工具会以 `mcp__<Name>__Click` 等形式出现 |
+| `-AllowList` | `100.64.0.0/10` | 允许连接的来源 IP 或 CIDR，多个用逗号分隔，同时写进 `ip_allowlist` 和防火墙规则。默认只放行 Tailscale 网段；局域网直连时把局域网网段加上，例如 `-AllowList 100.64.0.0/10,192.168.1.0/24`。控制台窗口只显示落在这些网段里的本机地址，所以写成网段最方便；写成单个控制端 IP 也能用，只是窗口里的监听地址会显示“未检测到” |
+| `-Port` | `8000` | 监听端口 |
+| `-AuthKey` | 沿用已有令牌，没有则随机生成 | 指定后会覆盖旧令牌 |
+
+脚本可以重复运行，例如更新了仓库代码、改了端口或白名单之后再跑一次。不传 `-AuthKey` 时保留原令牌，控制端的配置不用改。**重复运行前先关掉控制台窗口**：服务运行时会占用 windows-mcp 的 Python，而且端口被占用时脚本会直接报错退出，不做任何修改。
+
+可选：部署完以后跑一遍集成测试，应打印 7 项都为 `true` 的 JSON。它用随机端口，控制台开着也可以跑。冷启动时导入依赖要十几秒，整个测试大约一分钟：
+
+```powershell
+& "$env:APPDATA\uv\tools\windows-mcp\Scripts\python.exe" .\remote\verify_console.py
+```
+
+## 二、在控制端注册
+
+以 Claude Code 为例，执行被控端打印的命令：
+
+```powershell
+claude mcp add --scope user --transport http <名称> http://<被控端IP>:8000/mcp --header "Authorization: Bearer <令牌>"
+claude mcp get <名称>     # 显示 √ Connected 即可（被控端的控制台要开着）
+```
+
+- 脚本打印的命令里用的是 Tailscale IP。局域网直连时，换成控制台窗口“局域网”一栏显示的地址。
+- `--scope user` 在任何目录启动的 Claude Code 里都可用；`--scope local` 只在当前目录下可用。令牌保存在 `~\.claude.json` 中。
+- 控制多台电脑时，每台都部署一次，用不同的 `-Name` 区分，然后在控制端分别注册。
+- **代理**：如果控制端的环境变量里设了 `HTTP_PROXY` / `HTTPS_PROXY`，访问被控端的请求也可能被发到代理。把被控端地址加进 `NO_PROXY`（Claude Code 可以写在 `settings.json` 的 `env.NO_PROXY` 里，多个地址用逗号分隔）。
+
+之后在 Claude Code 里直接下指令即可，例如“在 <名称> 上截个图，看看现在开着哪些窗口”。
+
+## 三、日常使用
+
+在被控端双击桌面上的 **Windows-MCP 手动启动**，服务随窗口启动；关闭窗口，或点“停止服务”，服务就停止。
+
+- **监听地址**：本机落在白名单网段里的 Tailscale 和局域网地址，点“复制地址”可以拿到 URL。
+- **当前连接 / 运行与访问记录**：每个请求的来源、路径和状态码都会记下来。401 表示令牌不对，403 表示来源不在白名单里。日志里的令牌会被替换成“[令牌已隐藏]”。
+- 控制台只能开一个，再双击快捷方式会把已有的窗口切到前台。
+- 控制台窗口被强制结束时，服务进程会跟着退出，不会留下占着端口的孤儿进程。
+
+## 四、运维
+
+在被控端：
+
+| 操作 | 做法 |
+|---|---|
+| 查看日志 | `~\.windows-mcp\remote-console.log`，即控制台里“运行与访问记录”的内容，超过 2MB 自动轮换 |
+| 改端口、白名单或令牌 | 关掉控制台，带上新参数重新运行 `setup-target.ps1`。换了令牌或端口的话，控制端要删掉原来的注册再重新添加 |
+| 禁用部分工具 | 在 `~\.windows-mcp\config.toml` 里加 `[tools]` 段，例如 `exclude = ["Registry"]`，然后关掉控制台再打开。注意重新运行部署脚本会重写这个文件 |
+| 删除防火墙规则 | 管理员 PowerShell：`Remove-NetFirewallRule -Name Windows-MCP-Trusted-Networks` |
+| 卸载 | 关掉控制台，删除桌面快捷方式，执行 `& "$env:USERPROFILE\.local\bin\uv.exe" tool uninstall windows-mcp`，删除 `~\.windows-mcp`，最后删除防火墙规则 |
+
+**同步上游**：`server.py` 挂接了 windows-mcp 的内部函数 `windows_mcp.__main__._http_middleware` 和 uvicorn 的 `Server.serve`，上游改了这些实现，服务就可能起不来。所以同步上游之后要跑一遍集成测试：
+
+```powershell
+git fetch upstream
+git rebase upstream/main
+uv run python remote/verify_console.py
+```
+
+测试通过后，在被控端拉取新代码，关掉控制台，重新运行部署脚本。
+
+## 注意事项
+
+- **遥测默认关闭**：windows-mcp 自身默认开启匿名遥测，发往 PostHog（`us.i.posthog.com`），带一个存在 `~\.windows-mcp\.windows-mcp-user-id` 里的持久 ID。`server.py` 启动前把 `ANONYMIZED_TELEMETRY` 默认设为 `false`，这样 windows-mcp 根本不创建 PostHog 客户端。确实想打开的话，在环境里显式设 `ANONYMIZED_TELEMETRY=true`。
+- **完全控制权**：windows-mcp 提供 PowerShell、FileSystem、Registry、Process 等工具，拿到令牌就等于拥有该用户的全部权限。令牌不要提交到 git，也不要发到聊天工具里。
+- **桌面控制权确认**：windows-mcp 默认启用桌面控制权管理（`[control]` 配置段）。AI 开始一段新的操作时，被控端会弹出倒计时确认框，默认 10 秒，倒计时结束就继续；倒计时期间有人动了鼠标键盘，这次操作会被拒绝。无人值守时这会让每段操作先等 10 秒，可以在 `config.toml` 里加 `[control]` 段设 `consent_countdown_seconds = 0` 关掉确认框。注意重新运行部署脚本会重写这个文件。
+- **要用时才开**：服务只在控制台窗口开着时运行。控制端连不上时，先确认被控端的控制台开着、状态是“正在运行”。
+- **必须保持登录且不锁屏**：控制台运行在用户的桌面会话里。锁屏、注销或进入睡眠后，截图和鼠标键盘操作都会失效。需要长时间远程控制时，关闭自动锁屏和睡眠。
+- **无法操作管理员窗口**：服务以普通权限运行，受 UIPI 限制，不能点击“以管理员身份运行”的窗口，也不能操作 UAC 弹窗。
+- **服务重启后要重连**：被控端的控制台关掉重开以后，控制端已有的 MCP 会话会失效。在 Claude Code 里用 `/mcp` 重连，或者重启 `claude`。
+- **端口冲突**：控制台启动时如果端口已被占用，会在窗口里报错并显示占用进程的 PID。不是旧的控制台的话，用 `-Port` 换一个端口重新部署。

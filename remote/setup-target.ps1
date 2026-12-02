@@ -1,0 +1,173 @@
+﻿<#
+.SYNOPSIS
+  在被控 Windows 电脑上部署 Windows-MCP 远程服务（桌面快捷方式手动启动）。
+
+.DESCRIPTION
+  把整个仓库拷到被控端，以“将被控制的那个用户”登录后，在普通（非管理员）PowerShell 中运行：
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\remote\setup-target.ps1
+
+  脚本会：
+    1. 安装 uv（如未安装），按仓库的 uv.lock 锁定依赖，从本仓库源码安装 windows-mcp
+    2. 写入 ~/.windows-mcp/config.toml（streamable-http、0.0.0.0、Bearer 令牌、来源白名单）
+    3. 添加只放行白名单来源的入站防火墙规则（会弹出一次 UAC）
+    4. 在桌面创建“Windows-MCP 手动启动”快捷方式
+    5. 打印控制端需要执行的 claude mcp add 命令
+
+  windows-mcp 的匿名遥测由 windows_mcp.remote.server 默认关闭，不需要另设环境变量。
+  服务不会自动启动：双击桌面快捷方式打开控制台窗口即启动服务，关闭窗口即停止服务。
+  可重复运行：未指定 -AuthKey 时沿用已有令牌，控制端配置无需改动。运行前要先关掉控制台窗口。
+
+.PARAMETER AllowList
+  允许连接的来源 IP / CIDR，多个用逗号分隔。默认只放行 Tailscale 网段 100.64.0.0/10。
+  局域网直连时把局域网网段加进来，例如 -AllowList 100.64.0.0/10,192.168.1.0/24。
+  控制台窗口只显示落在这些网段里的本机地址，所以这里写网段，不写单个控制端 IP。
+
+.PARAMETER Port
+  监听端口，默认 8000。
+
+.PARAMETER AuthKey
+  Bearer 令牌。不指定时沿用已有令牌，没有则随机生成。
+
+.PARAMETER Name
+  控制端里给这台电脑起的 MCP 名称，默认是小写计算机名。
+#>
+param(
+    [string[]]$AllowList = @("100.64.0.0/10"),
+    [int]$Port = 8000,
+    [string]$AuthKey,
+    [string]$Name = $env:COMPUTERNAME.ToLower()
+)
+
+$ErrorActionPreference = "Stop"
+
+$PythonVersion = "3.14"
+
+function Invoke-Native {
+    param([string]$Exe, [string[]]$Arguments)
+    & $Exe @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "命令失败（退出码 $LASTEXITCODE）：$Exe $($Arguments -join ' ')" }
+}
+
+# -File 方式传参时 "a,b" 会作为一个字符串传入，这里统一拆分
+$AllowList = @($AllowList -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+if ($AllowList.Count -eq 0) { throw "AllowList 不能为空" }
+
+$repo = Split-Path -Parent $PSScriptRoot
+foreach ($f in @("pyproject.toml", "uv.lock", "src\windows_mcp\remote\console.py")) {
+    if (-not (Test-Path (Join-Path $repo $f))) { throw "缺少 $f，要把整个仓库拷到被控端，从 remote 目录运行本脚本" }
+}
+
+# 控制台运行时会锁住 windows-mcp 的 Python，重装会失败；端口被别的程序占用时服务也起不来
+$owner = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($owner) {
+    $proc = Get-Process -Id $owner.OwningProcess -ErrorAction SilentlyContinue
+    throw "端口 $Port 正被进程 $($owner.OwningProcess)（$($proc.ProcessName)）监听。先关掉 Windows-MCP 控制台窗口；不是它的话用 -Port 换一个端口"
+}
+
+$configDir = Join-Path $env:USERPROFILE ".windows-mcp"
+$configFile = Join-Path $configDir "config.toml"
+
+# 1. uv 与 windows-mcp
+$uv = Join-Path $env:USERPROFILE ".local\bin\uv.exe"
+if (-not (Test-Path $uv)) {
+    Write-Host "== 安装 uv"
+    powershell -NoProfile -ExecutionPolicy ByPass -Command "irm https://astral.sh/uv/install.ps1 | iex"
+    if (-not (Test-Path $uv)) { throw "uv 安装失败：未找到 $uv" }
+}
+
+Write-Host "== 从 $repo 安装 windows-mcp（依赖版本按 uv.lock；没有 Python $PythonVersion 时 uv 会自动下载）"
+$constraints = Join-Path ([IO.Path]::GetTempPath()) "windows-mcp-constraints-$PID.txt"
+try {
+    Invoke-Native $uv @("export", "--project", $repo, "--frozen", "--no-dev", "--no-hashes",
+        "--no-emit-project", "--no-header", "--quiet", "--output-file", $constraints)
+    Invoke-Native $uv @("tool", "install", $repo, "--python", $PythonVersion,
+        "--constraints", $constraints, "--reinstall-package", "windows-mcp")
+} finally {
+    Remove-Item -LiteralPath $constraints -ErrorAction SilentlyContinue
+}
+$toolScripts = Join-Path (& $uv tool dir) "windows-mcp\Scripts"
+$python = Join-Path $toolScripts "python.exe"
+$pythonw = Join-Path $toolScripts "pythonw.exe"
+foreach ($exe in @($python, $pythonw)) { if (-not (Test-Path $exe)) { throw "未找到 $exe" } }
+& $python -c "import tkinter, windows_mcp.remote.console"
+if ($LASTEXITCODE -ne 0) { throw "控制台模块无法导入。如果是缺少 tkinter，重装 Python 时勾选 Tcl/Tk" }
+
+# 2. 配置文件
+New-Item -ItemType Directory -Force -Path $configDir | Out-Null
+if (-not $AuthKey -and (Test-Path $configFile)) {
+    $m = Select-String -Path $configFile -Pattern '^\s*auth_key\s*=\s*"([^"]+)"' | Select-Object -First 1
+    if ($m) { $AuthKey = $m.Matches[0].Groups[1].Value; Write-Host "== 沿用已有令牌" }
+}
+if (-not $AuthKey) {
+    $bytes = New-Object byte[] 32
+    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $AuthKey = [Convert]::ToBase64String($bytes).TrimEnd("=").Replace("+", "-").Replace("/", "_")
+    Write-Host "== 已生成新令牌"
+}
+if ($AuthKey -match '["\\\s]') { throw "AuthKey 不能包含引号、反斜杠或空白字符" }
+
+$allowToml = ($AllowList | ForEach-Object { "`"$_`"" }) -join ", "
+$toml = @"
+[server]
+transport = "streamable-http"
+host = "0.0.0.0"
+port = $Port
+auth_key = "$AuthKey"
+
+[security]
+ip_allowlist = [$allowToml]
+"@
+# tomllib 不接受 BOM，必须写无 BOM 的 UTF-8
+[IO.File]::WriteAllText($configFile, $toml + "`n", (New-Object Text.UTF8Encoding $false))
+Write-Host "== 已写入 $configFile"
+
+# 早期版本把控制台程序拷进配置目录，现在它们随 windows-mcp 包安装
+foreach ($f in @("manual_console.pyw", "manual_server.py", "verify-manual-console.py")) {
+    $old = Join-Path $configDir $f
+    if (Test-Path $old) { Remove-Item -LiteralPath $old; Write-Host "== 已删除旧文件 $old" }
+}
+
+# 3. 防火墙：只放行白名单来源
+$ruleName = "Windows-MCP-Trusted-Networks"
+$remote = ($AllowList | ForEach-Object { "'$_'" }) -join ","
+$fwCmd = "`$ErrorActionPreference = 'Stop'; " +
+         "Remove-NetFirewallRule -Name '$ruleName' -ErrorAction SilentlyContinue; " +
+         "New-NetFirewallRule -Name '$ruleName' -DisplayName 'Windows-MCP (TCP $Port)' -Direction Inbound -Action Allow " +
+         "-Protocol TCP -LocalPort $Port -RemoteAddress $remote -Profile Any -EdgeTraversalPolicy Block | Out-Null"
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+Write-Host "== 配置防火墙规则 $ruleName（放行 $($AllowList -join ', ') -> TCP $Port）"
+if ($isAdmin) {
+    Invoke-Expression $fwCmd
+} else {
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($fwCmd))
+    $p = Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList "-NoProfile -EncodedCommand $encoded"
+    if ($p.ExitCode -ne 0) { throw "防火墙规则添加失败（退出码 $($p.ExitCode)）" }
+}
+
+# 4. 桌面快捷方式
+$lnkPath = Join-Path ([Environment]::GetFolderPath("Desktop")) "Windows-MCP 手动启动.lnk"
+$lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($lnkPath)
+$lnk.TargetPath = $pythonw
+$lnk.Arguments = "-m windows_mcp.remote.console"
+$lnk.WorkingDirectory = $configDir
+$lnk.IconLocation = "$env:SystemRoot\System32\shell32.dll,17"
+$lnk.Description = "手动启动 Windows-MCP，显示监听地址和连接；关闭窗口即停止服务。"
+$lnk.Save()
+Write-Host "== 已创建快捷方式 $lnkPath"
+
+# 5. 输出控制端命令
+$targetIp = $null
+$tailscale = "C:\Program Files\Tailscale\tailscale.exe"
+if (Test-Path $tailscale) {
+    try { $targetIp = (& $tailscale ip -4 2>$null | Select-Object -First 1) } catch { }
+}
+if (-not $targetIp) { $targetIp = "<本机IP>" }
+
+Write-Host ""
+Write-Host "部署完成。服务不会自动启动：双击桌面上的“Windows-MCP 手动启动”即启动服务，关闭窗口即停止。" -ForegroundColor Green
+Write-Host "在控制端执行（局域网直连时换成控制台窗口里显示的局域网地址；--scope 见 remote\README.md）："
+Write-Host ""
+Write-Host "  claude mcp add --scope user --transport http $Name http://${targetIp}:$Port/mcp --header `"Authorization: Bearer $AuthKey`"" -ForegroundColor Cyan
+Write-Host ""
+Write-Host "令牌等同于这台电脑的完全控制权，请勿外泄。"
