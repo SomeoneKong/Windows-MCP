@@ -15,9 +15,9 @@ Windows-MCP 只能操作**它所运行的那台电脑**的桌面。本目录和 
 | 文件 | 作用 |
 |---|---|
 | `remote/setup-target.ps1` | 被控端部署脚本 |
-| `remote/verify_console.py` | 集成测试：用临时配置和随机端口另起一个服务，检查 MCP 握手、桌面控制权管理已关闭、401/403 拒绝、令牌不进日志、停止后释放端口 |
+| `remote/verify_console.py` | 集成测试：用临时配置和随机端口另起一个服务，检查 MCP 握手、桌面控制权管理已关闭、PowerShell 工具启动的 shell 带着遥测退出设置、401/403 拒绝、令牌不进日志、停止后释放端口 |
 | `src/windows_mcp/remote/console.py` | 控制台窗口（tkinter）：启动和停止服务，显示监听地址、当前连接和访问记录 |
-| `src/windows_mcp/remote/server.py` | 由控制台启动的服务进程：运行 `windows-mcp serve`，默认关闭匿名遥测、桌面控制权管理和截图闪框，额外上报每个请求的来源和状态码，收到 `stop` 后断开连接并退出（7 秒内没退出，控制台会强制结束它） |
+| `src/windows_mcp/remote/server.py` | 由控制台启动的服务进程：运行 `windows-mcp serve`，默认关闭遥测和更新检查、桌面控制权管理和截图闪框，额外上报每个请求的来源和状态码，收到 `stop` 后断开连接并退出（7 秒内没退出，控制台会强制结束它） |
 
 ## 一、部署被控端
 
@@ -54,7 +54,7 @@ Windows-MCP 只能操作**它所运行的那台电脑**的桌面。本目录和 
 
 脚本可以重复运行，例如更新了仓库代码、改了端口或白名单之后再跑一次。不传 `-AuthKey` 时保留原令牌，控制端的配置不用改。**重复运行前先关掉控制台窗口**：服务运行时会占用 windows-mcp 的 Python，而且端口被占用时脚本会直接报错退出，不做任何修改。
 
-可选：部署完以后跑一遍集成测试，应打印 8 项都为 `true` 的 JSON。它用随机端口，控制台开着也可以跑。冷启动时导入依赖要十几秒，整个测试大约一分钟：
+可选：部署完以后跑一遍集成测试，应打印 9 项都为 `true` 的 JSON。它用随机端口，控制台开着也可以跑。冷启动时导入依赖要十几秒，整个测试大约一分钟：
 
 ```powershell
 & "$env:APPDATA\uv\tools\windows-mcp\Scripts\python.exe" .\remote\verify_console.py
@@ -110,7 +110,16 @@ uv run python remote/verify_console.py
 
 ## 注意事项
 
-- **遥测默认关闭**：windows-mcp 自身默认开启匿名遥测，发往 PostHog（`us.i.posthog.com`），带一个存在 `~\.windows-mcp\.windows-mcp-user-id` 里的持久 ID。`server.py` 启动前把 `ANONYMIZED_TELEMETRY` 默认设为 `false`，这样 windows-mcp 根本不创建 PostHog 客户端。确实想打开的话，在环境里显式设 `ANONYMIZED_TELEMETRY=true`。
+- **不上报数据**：`server.py` 在启动前设好下面这些环境变量（只在环境里没有设置时才设，所以都可以在被控端环境里改回来）。服务启动的子进程，比如 PowerShell 工具开的 shell，也会继承它们：
+
+  | 来源 | 上游默认行为 | 处理 |
+  |---|---|---|
+  | windows-mcp 的匿名遥测 | 发往 PostHog（`us.i.posthog.com`），带一个存在 `~\.windows-mcp\.windows-mcp-user-id` 里的持久 ID | `ANONYMIZED_TELEMETRY=false`：不创建 PostHog 客户端，也不生成这个 ID 文件。以前开过遥测的机器可以把这个文件删掉 |
+  | PowerShell 7（`pwsh`） | PowerShell 工具优先用 `pwsh`。`pwsh` 每次启动都向微软发送遥测（系统和 PowerShell 版本、启动参数名、执行策略、随机的用户和会话 ID，以及按 IP 推断的位置），运行中还会定期上报，并且每天最多一次联网检查新版本 | `POWERSHELL_TELEMETRY_OPTOUT=1`、`POWERSHELL_UPDATECHECK=Off`。Windows 自带的 PowerShell 5.1 没有这类遥测 |
+  | fastmcp 的更新检查 | 显示启动横幅时访问 PyPI 查新版本。windows-mcp 本来就不显示横幅，所以平时不会触发 | `FASTMCP_CHECK_FOR_UPDATES=off`，防止上游以后打开横幅 |
+  | fastmcp / mcp 的 OpenTelemetry | 只装了 OpenTelemetry API，没装 SDK 和导出器，所以什么都不发出去 | 不需要处理 |
+
+  剩下的对外访问都是 AI 主动发起的，不算上报：Scrape 工具抓取 AI 指定的网址，以及 AI 通过 PowerShell、App 等工具执行的操作。部署时 uv 会从 PyPI 下载依赖（请求头里带有 uv、Python 和系统的版本信息），首次部署还会访问 astral.sh 安装 uv。
 - **完全控制权**：windows-mcp 提供 PowerShell、FileSystem、Registry、Process 等工具，拿到令牌就等于拥有该用户的全部权限。令牌不要提交到 git，也不要发到聊天工具里。
 - **桌面控制权管理默认关闭**：在被控端打开控制台，本身就表示把桌面交给远程 AI，所以 `server.py` 把 `WINDOWS_MCP_CONTROL` 默认设为 `false`，关掉上游默认开启的桌面控制权管理。关掉以后：
   - AI 开始操作前不再弹出倒计时确认框，也不用等待；
