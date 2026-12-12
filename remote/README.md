@@ -54,7 +54,7 @@ Windows-MCP 只能操作**它所运行的那台电脑**的桌面。本目录和 
   - 源码：用 `uv export` 从仓库的 `uv.lock` 导出依赖版本作为约束，再 `uv tool install` 从源码安装 windows-mcp（Python 3.14）。
   - 两种方式下，所有依赖的版本都与 `uv.lock` 一致。
 - 写 `~\.windows-mcp\config.toml`。
-- 添加入站防火墙规则 `Windows-MCP-Trusted-Networks`，只放行白名单来源访问这个端口。
+- 添加入站防火墙规则 `Windows-MCP-Trusted-Networks`，只放行白名单来源访问服务的 Python 程序在这个端口上的监听，并删除 Windows 以前给这个程序自动建的阻止规则。
 - 在桌面创建快捷方式，用安装好的 `pythonw` 执行 `-m windows_mcp.remote.console`。
 - **不注册任何自启**，没有计划任务，也不进启动文件夹；发布包的 Python 也不写注册表、不加进 PATH，不影响本机已有的 Python。
 
@@ -159,4 +159,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\remote\build-bundle.ps1 -V
 - **必须保持登录且不锁屏**：控制台运行在用户的桌面会话里。锁屏、注销或进入睡眠后，截图和鼠标键盘操作都会失效。需要长时间远程控制时，关闭自动锁屏和睡眠。
 - **无法操作管理员窗口**：服务以普通权限运行，受 UIPI 限制，不能点击“以管理员身份运行”的窗口，也不能操作 UAC 弹窗。
 - **服务重启后要重连**：被控端的控制台关掉重开以后，控制端已有的 MCP 会话会失效。在 Claude Code 里用 `/mcp` 重连，或者重启 `claude`。
+- **防火墙弹窗**：部署脚本已经给服务的 Python 程序建了允许规则，正常不会弹出“是否允许访问网络”。万一弹出，不要点取消：取消会留下阻止规则，它优先于允许规则，控制端就连不上了。已经点了取消的话，关掉控制台，重新运行部署脚本就能清掉。
 - **端口冲突**：控制台启动时如果端口已被占用，会在窗口里报错并显示占用进程的 PID。不是旧的控制台的话，用 `-Port` 换一个端口重新部署。

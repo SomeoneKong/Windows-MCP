@@ -7,6 +7,7 @@ random port, so a running console is not affected. Prints a JSON object of passe
 """
 
 import asyncio
+from http.client import HTTPConnection
 import json
 from pathlib import Path
 import secrets
@@ -16,10 +17,9 @@ import threading
 import time
 import tkinter as tk
 from urllib.error import HTTPError
-from urllib.request import build_opener, ProxyHandler, Request
+from urllib.request import build_opener, ProxyHandler
 
 from fastmcp import Client
-import psutil
 
 from windows_mcp.remote.console import ControlWindow
 
@@ -29,17 +29,6 @@ SHELL_ENV_PROBE = (
     'Write-Output "$env:ANONYMIZED_TELEMETRY|$env:POWERSHELL_TELEMETRY_OPTOUT|'
     '$env:POWERSHELL_UPDATECHECK"'
 )
-
-
-def outside_ip():
-    """A local non-loopback IPv4; requests to it come from that address, outside 127.0.0.1/32."""
-    for entries in psutil.net_if_addrs().values():
-        for entry in entries:
-            if entry.family == socket.AF_INET and not entry.address.startswith(
-                ("127.", "169.254.")
-            ):
-                return entry.address
-    raise AssertionError("No non-loopback IPv4 address to test the source allowlist with")
 
 
 def main():
@@ -56,8 +45,10 @@ def main():
         prefix="windows-mcp-console-test-", ignore_cleanup_errors=True
     ) as folder:
         config = Path(folder) / "config.toml"
+        # Loopback only: listening on other addresses makes Windows Firewall prompt for this
+        # python.exe and add block rules, which would also cut off the installed service.
         config.write_text(
-            f'[server]\ntransport = "streamable-http"\nhost = "0.0.0.0"\nport = {port}\nauth_key = "{token}"\n'
+            f'[server]\ntransport = "streamable-http"\nhost = "127.0.0.1"\nport = {port}\nauth_key = "{token}"\n'
             '[security]\nip_allowlist = ["127.0.0.1/32"]\n',
             encoding="utf-8",
         )
@@ -141,14 +132,12 @@ def main():
             wait_for(lambda: any(e["status"] == 401 for e in app.activity.values()))
             results["auth_rejection_visible"] = True
 
-            req = Request(
-                f"http://{outside_ip()}:{port}/mcp", headers={"Authorization": f"Bearer {token}"}
-            )
-            try:
-                opener.open(req, timeout=5)
-                raise AssertionError("Source outside allowlist was accepted")
-            except HTTPError as exc:
-                assert exc.code == 403, exc.code
+            # 127.0.0.2 is also loopback but outside the 127.0.0.1/32 allowlist.
+            outsider = HTTPConnection("127.0.0.1", port, timeout=5, source_address=("127.0.0.2", 0))
+            outsider.request("GET", "/mcp", headers={"Authorization": f"Bearer {token}"})
+            status = outsider.getresponse().status
+            outsider.close()
+            assert status == 403, status
             wait_for(lambda: any(e["status"] == 403 for e in app.activity.values()))
             results["source_allowlist_preserved"] = True
             assert token not in app.log_widget.get("1.0", "end")

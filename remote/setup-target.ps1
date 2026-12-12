@@ -158,12 +158,19 @@ foreach ($f in @("manual_console.pyw", "manual_server.py", "verify-manual-consol
 }
 
 # 3. 防火墙：只放行白名单来源
+# 规则要指明程序：程序没有允许规则时，Windows 会在它首次监听时弹窗询问并先建阻止规则，
+# 阻止规则优先于放行规则，服务就连不上了。venv 里的 python.exe 只是启动器，监听的是它背后的解释器
+$listener = & $python -c "import os, sys; print(os.path.realpath(sys._base_executable))"
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $listener)) { throw "无法确定监听端口的 Python 程序" }
+$program = $listener.Replace("'", "''")
 $ruleName = "Windows-MCP-Trusted-Networks"
 $remote = ($AllowList | ForEach-Object { "'$_'" }) -join ","
 $fwCmd = "`$ErrorActionPreference = 'Stop'; " +
          "Remove-NetFirewallRule -Name '$ruleName' -ErrorAction SilentlyContinue; " +
+         "Get-NetFirewallApplicationFilter | Where-Object Program -eq '$program' | Get-NetFirewallRule | " +
+         "Where-Object { `$_.Action -eq 'Block' -and `$_.Direction -eq 'Inbound' } | Remove-NetFirewallRule; " +
          "New-NetFirewallRule -Name '$ruleName' -DisplayName 'Windows-MCP (TCP $Port)' -Direction Inbound -Action Allow " +
-         "-Protocol TCP -LocalPort $Port -RemoteAddress $remote -Profile Any -EdgeTraversalPolicy Block | Out-Null"
+         "-Program '$program' -Protocol TCP -LocalPort $Port -RemoteAddress $remote -Profile Any -EdgeTraversalPolicy Block | Out-Null"
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
 Write-Host "== 配置防火墙规则 $ruleName（放行 $($AllowList -join ', ') -> TCP $Port）"
